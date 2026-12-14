@@ -1,0 +1,23 @@
+{
+    "architecture": "ResNet18",
+    "dataset": "CIFAR10",
+    "num_classes": 10,
+    "epochs": 10,
+    "batch_size": 64,
+    "learning_rate": 0.1,
+    "weight_decay": 0.0005,
+    "momentum": 0.9,
+    "seed": 42,
+    "class_names": [
+        "airplane",
+        "automobile",
+        "bird",
+        "cat",
+        "deer",
+        "dog",
+        "frog",
+        "horse",
+        "ship",
+        "truck"
+    ]
+}
