@@ -315,15 +315,15 @@ for layer_name in retain_statistics:
     retain_info = retain_statistics[layer_name]
     forget_info = forget_statistics[layer_name]
 
-    print(f"\nLayer: {layer_name}")
-    print("Retain covariance shape:",
-          retain_info["covariance"].shape)
-    print("Forget covariance shape:",
-          forget_info["covariance"].shape)
-    print("Retain observations:",
-          retain_info["observations"])
-    print("Forget observations:",
-          forget_info["observations"])
+   # print(f"\nLayer: {layer_name}")
+    #print("Retain covariance shape:",
+     #     retain_info["covariance"].shape)
+    #print("Forget covariance shape:",
+    #      forget_info["covariance"].shape)
+   # print("Retain observations:",
+    #      retain_info["observations"])
+   # print("Forget observations:",
+  #        forget_info["observations"])
 
 
 # ============================================================
@@ -396,31 +396,7 @@ forget_svd = calculate_svd_statistics(
 )
 
 
-# ============================================================
-# 14. Inspect SVD results
-# ============================================================
 
-for layer_name in ["conv1", "layer1.0.conv1", "fc"]:
-
-    print(f"\nLayer: {layer_name}")
-
-    print("Retain directions:",
-          retain_svd[layer_name]["directions"].shape)
-
-    print("Forget directions:",
-          forget_svd[layer_name]["directions"].shape)
-
-    print("First 10 retain eigenvalues:")
-    print(retain_svd[layer_name]["eigenvalues"][:10])
-
-    print("First 10 forget eigenvalues:")
-    print(forget_svd[layer_name]["eigenvalues"][:10])
-
-    print("First 10 retain importance values:")
-    print(retain_svd[layer_name]["importance"][:10])
-
-    print("First 10 forget importance values:")
-    print(forget_svd[layer_name]["importance"][:10])
 
 
 
@@ -450,128 +426,153 @@ forget_weights = calculate_importance_weights(
 )
 
 
-# ============================================================
-# 16. CONSTRUCT IMPORTANCE MATRICES
-# ============================================================
 
-V_r = retain_svd["conv1"]["directions"]
-V_f = forget_svd["conv1"]["directions"]
+MAX_RANK = 128
 
-M_r = (V_r * retain_weights.unsqueeze(0)) @ V_r.T
-M_f = (V_f * forget_weights.unsqueeze(0)) @ V_f.T
-
-
-# ============================================================
-# 17. CONSTRUCT FORGETTING PROJECTION
-# ============================================================
-
-I = torch.eye(M_f.shape[0], dtype=M_f.dtype)
-
-P = I - M_f + M_f @ M_r
-
-print("Projection shape:", P.shape)
-print("Projection finite:", torch.isfinite(P).all().item())
-
-
-# ============================================================
-# 18. PRESERVE ORIGINAL MODEL AND CREATE COPY
-# ============================================================
-
-# Keep the original trained model unchanged
 original_model = copy.deepcopy(model)
-
-# This copy will receive the unlearning transformation
-unlearned_model = copy.deepcopy(model)
+unlearned_model = copy.deepcopy(original_model)
 
 
-# ============================================================
-# 19. MODIFY CONV1 WEIGHTS
-# ============================================================
+def get_top_components(svd_info, max_rank=MAX_RANK):
+    """Select the leading eigenvectors and their importance weights."""
+    importance = svd_info["importance"]
+    rank = min(max_rank, len(importance))
 
-# Original convolution weights:
-# (out_channels, in_channels, kernel_height, kernel_width)
+    directions = svd_info["directions"][:, :rank]
+    weights = importance[:rank]
 
-original_weight = unlearned_model.conv1.weight.data
+    captured_energy = weights.sum().item()
 
-out_channels = original_weight.shape[0]
+    return directions, weights, captured_energy
 
-# Flatten each output filter:
-# (64, 3, 3, 3) -> (64, 27)
 
-W = original_weight.reshape(out_channels, -1)
+changed_layers = 0
+retain_energy_values = []
+forget_energy_values = []
 
-# Convert projection to the model's dtype
-P = P.to(dtype=W.dtype, device=W.device)
+with torch.no_grad():
 
-# Apply the input-side projection
-W_new = W @ P.T
+    for name, module in unlearned_model.named_modules():
 
-# Restore original convolution weight dimensions
-unlearned_model.conv1.weight.data.copy_(
-    W_new.reshape_as(original_weight)
+        if not isinstance(module, (nn.Conv2d, nn.Linear)):
+            continue
+
+        # Retrieve the activation statistics for this module
+        V_r, p_r, retain_energy = get_top_components(
+            retain_svd[name]
+        )
+
+        V_f, p_f, forget_energy = get_top_components(
+            forget_svd[name]
+        )
+
+        # Calculate importance weights
+        w_r = calculate_importance_weights(p_r, ALPHA_RETAIN)
+        w_f = calculate_importance_weights(p_f, ALPHA_FORGET)
+
+        # Convert everything to the model's weight dtype/device
+        W = module.weight.detach().reshape(module.weight.shape[0], -1)
+
+        V_r = V_r.to(device=W.device, dtype=W.dtype)
+        V_f = V_f.to(device=W.device, dtype=W.dtype)
+
+        w_r = w_r.to(device=W.device, dtype=W.dtype)
+        w_f = w_f.to(device=W.device, dtype=W.dtype)
+
+        # Apply the projection without explicitly constructing
+        # the full dense projection matrix P.
+        #
+        # P = I - M_f + M_f @ M_r
+        # W_new = W @ P.T
+
+        WV_f = W @ V_f
+
+        forget_term = (
+            WV_f * w_f.unsqueeze(0)
+        ) @ V_f.T
+
+        retain_term = (
+            (W @ V_r) * w_r.unsqueeze(0)
+        ) @ (V_r.T @ V_f)
+
+        retain_term = (
+            retain_term * w_f.unsqueeze(0)
+        ) @ V_f.T
+
+        W_new = W - forget_term + retain_term
+
+        module.weight.copy_(W_new.reshape_as(module.weight))
+
+        changed_layers += 1
+        retain_energy_values.append(retain_energy)
+        forget_energy_values.append(forget_energy)
+
+
+print(f"Modified modules: {changed_layers}")
+print(
+    f"Minimum retained activation energy: "
+    f"{min(retain_energy_values):.2%}"
+)
+print(
+    f"Minimum forgotten activation energy: "
+    f"{min(forget_energy_values):.2%}"
 )
 
-unlearned_model.eval()
-
-print("conv1 weights modified successfully.")
 
 
 # ============================================================
-# 20. PREPARE TEST RETAIN AND FORGET SUBSETS
-# ============================================================
+# ==========================================
+# TEST DATASETS AND DATALOADERS
+# ==========================================
 
 test_targets = np.array(test_dataset.targets)
 
-test_forget_indices = np.where(
+forget_test_indices = np.where(
     test_targets == FORGET_CLASS
 )[0]
 
-test_retain_indices = np.where(
+retain_test_indices = np.where(
     test_targets != FORGET_CLASS
 )[0]
 
-test_forget_dataset = Subset(
-    test_dataset,
-    test_forget_indices.tolist()
+forget_test_dataset = torch.utils.data.Subset(
+    test_dataset, forget_test_indices
 )
 
-test_retain_dataset = Subset(
-    test_dataset,
-    test_retain_indices.tolist()
+retain_test_dataset = torch.utils.data.Subset(
+    test_dataset, retain_test_indices
 )
 
-test_forget_loader = DataLoader(
-    test_forget_dataset,
+forget_test_loader = DataLoader(
+    forget_test_dataset,
     batch_size=BATCH_SIZE,
     shuffle=False,
     num_workers=0
 )
 
-test_retain_loader = DataLoader(
-    test_retain_dataset,
+retain_test_loader = DataLoader(
+    retain_test_dataset,
     batch_size=BATCH_SIZE,
     shuffle=False,
     num_workers=0
 )
 
+# ==========================================
+# EVALUATION FUNCTION
+# ==========================================
 
-# ============================================================
-# 21. EVALUATION FUNCTION
-# ============================================================
-
-def evaluate_accuracy(model, loader, device):
+def evaluate_accuracy(model, loader):
 
     model.eval()
-
     correct = 0
     total = 0
 
-    with torch.inference_mode():
+    with torch.no_grad():
 
         for images, labels in loader:
 
-            images = images.to(device)
-            labels = labels.to(device)
+            images = images.to(DEVICE)
+            labels = labels.to(DEVICE)
 
             outputs = model(images)
             predictions = outputs.argmax(dim=1)
@@ -582,65 +583,43 @@ def evaluate_accuracy(model, loader, device):
     return 100 * correct / total
 
 
-# ============================================================
-# 22. EVALUATE ORIGINAL MODEL
-# ============================================================
+# ==========================================
+# EVALUATE ORIGINAL AND UNLEARNED MODELS
+# ==========================================
 
-original_retain_accuracy = evaluate_accuracy(
-    original_model,
-    test_retain_loader,
-    DEVICE
+original_retain_acc = evaluate_accuracy(
+    original_model, retain_test_loader
 )
 
-original_forget_accuracy = evaluate_accuracy(
-    original_model,
-    test_forget_loader,
-    DEVICE
+original_forget_acc = evaluate_accuracy(
+    original_model, forget_test_loader
 )
 
-
-# ============================================================
-# 23. EVALUATE UNLEARNED MODEL
-# ============================================================
-
-unlearned_retain_accuracy = evaluate_accuracy(
-    unlearned_model,
-    test_retain_loader,
-    DEVICE
+unlearned_retain_acc = evaluate_accuracy(
+    unlearned_model, retain_test_loader
 )
 
-unlearned_forget_accuracy = evaluate_accuracy(
-    unlearned_model,
-    test_forget_loader,
-    DEVICE
+unlearned_forget_acc = evaluate_accuracy(
+    unlearned_model, forget_test_loader
 )
-
-
-# ============================================================
-# 24. DISPLAY RESULTS
-# ============================================================
-
-print("\n========== UNLEARNING RESULTS ==========")
 
 print("\nOriginal model:")
-print(f"Retain accuracy: {original_retain_accuracy:.2f}%")
-print(f"Forget accuracy: {original_forget_accuracy:.2f}%")
+print(f"Retain accuracy: {original_retain_acc:.2f}%")
+print(f"Forget accuracy: {original_forget_acc:.2f}%")
 
-print("\nModified model (conv1 only):")
-print(f"Retain accuracy: {unlearned_retain_accuracy:.2f}%")
-print(f"Forget accuracy: {unlearned_forget_accuracy:.2f}%")
+print("\nUnlearned model (all 21 modules):")
+print(f"Retain accuracy: {unlearned_retain_acc:.2f}%")
+print(f"Forget accuracy: {unlearned_forget_acc:.2f}%")
 
 print("\nChanges:")
 print(
     f"Retain accuracy change: "
-    f"{unlearned_retain_accuracy - original_retain_accuracy:+.2f} percentage points"
+    f"{unlearned_retain_acc - original_retain_acc:+.2f} percentage points"
 )
-
 print(
     f"Forget accuracy change: "
-    f"{unlearned_forget_accuracy - original_forget_accuracy:+.2f} percentage points"
+    f"{unlearned_forget_acc - original_forget_acc:+.2f} percentage points"
 )
-
 
 
 

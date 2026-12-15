@@ -7,3 +7,9 @@ https://cave.cs.toronto.edu/kriz/cifar.html
 implementation resources:
 https://github.com/Harry24k/machine-unlearning-pytorch
 https://github.com/sangamesh-kodge/class_forgetting
+
+Up to now: 
+Class forgetting implementation with ResNet-18 results:
+Unlearned model (all 21 modules):
+Retain accuracy: 87.48%
+Forget accuracy: 8.80%
