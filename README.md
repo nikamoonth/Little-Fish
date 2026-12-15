@@ -5,8 +5,7 @@ An attempt to implement machine unlearning as simple as possible. A fish that fo
 https://cave.cs.toronto.edu/kriz/cifar.html
 
 ## implementation resources:
-https://github.com/Harry24k/machine-unlearning-pytorch
-
+for now:
 https://github.com/sangamesh-kodge/class_forgetting
 
 ## Up to now: 
